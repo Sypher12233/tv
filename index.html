@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>TV slideshow</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font-family: Arial, sans-serif; }
+  #stage { position: fixed; top: 50%; left: 50%; width: 100vw; height: 100vh; transform: translate(-50%, -50%); }
+  #stage.r90, #stage.r270 { width: 100vh; height: 100vw; }
+  #stage.r90 { transform: translate(-50%, -50%) rotate(90deg); }
+  #stage.r180 { transform: translate(-50%, -50%) rotate(180deg); }
+  #stage.r270 { transform: translate(-50%, -50%) rotate(270deg); }
+  #stage img { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: contain; opacity: 0; transition: opacity 1s; }
+  #stage.fill img { object-fit: cover; }
+  #stage img.on { opacity: 1; }
+  #msg { position: absolute; top: 0; right: 0; bottom: 0; left: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 8%; color: #fff; font-size: 32px; line-height: 1.4; }
+  #bar { position: fixed; left: 0; right: 0; bottom: 40px; text-align: center; opacity: 0; pointer-events: none; transition: opacity .3s; }
+  #bar.show { opacity: 1; pointer-events: auto; }
+  #bar button { font-size: 28px; padding: 18px 28px; margin: 6px; border: 2px solid #fff; border-radius: 8px; background: #222; color: #fff; cursor: pointer; }
+  #bar button:hover, #bar button:focus { background: #fff; color: #000; outline: none; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div id="stage"><img alt=""><img alt=""><div id="msg">Loading photos…</div></div>
+<div id="bar">
+  <button id="prev">Back</button>
+  <button id="next">Next</button>
+  <button id="rotate">Rotate</button>
+  <button id="fit">Fit / Fill</button>
+  <button id="full">Full screen</button>
+</div>
+
+<script>
+// ===== SETTINGS =====
+var SECONDS = 10;        // time each photo stays up
+var CHECK_MINUTES = 10;  // how often to look for new photos
+var FOLDER = "photos";   // default folder. Per TV: add ?folder=tv2 to the address
+var OWNER = "";          // GitHub username. Blank = work it out from the address
+var REPO = "";           // repository name. Blank = work it out from the address
+// ====================
+
+var q = new URLSearchParams(location.search);
+var folder = (q.get("folder") || FOLDER).replace(/^\/+|\/+$/g, "");
+SECONDS = Math.max(2, Number(q.get("seconds")) || SECONDS);
+if (/\.github\.io$/i.test(location.hostname)) {
+  OWNER = OWNER || location.hostname.split(".")[0];
+  REPO = REPO || location.pathname.split("/")[1];
+}
+
+var stage = document.getElementById("stage"), msg = document.getElementById("msg"), bar = document.getElementById("bar");
+var imgs = stage.querySelectorAll("img");
+var photos = [], index = -1, front = 0, timer = null, barTimer = null, run = 0, pending = "";
+
+// Storage can be blocked on some TVs, so never rely on it
+function load(k) { try { return localStorage.getItem("tv:" + folder + ":" + k); } catch (e) { return null; } }
+function save(k, v) { try { localStorage.setItem("tv:" + folder + ":" + k, v); } catch (e) {} }
+
+var angle = Number(q.get("rotate") || load("angle")) || 0;
+var fill = (q.get("fit") || load("fit")) === "fill";
+function applyLook() {
+  stage.className = (angle ? "r" + angle : "") + (fill ? " fill" : "");
+}
+
+function say(text) { msg.textContent = text; msg.hidden = !text; }
+function encodePath(p) { return p.split("/").map(encodeURIComponent).join("/"); }
+
+function setPhotos(list) {
+  var current = photos[index] && photos[index].name;
+  photos = list;
+  index = photos.findIndex(function (p) { return p.name === current; });
+  if (!photos.length) {
+    run++; clearTimeout(timer);
+    imgs[0].className = imgs[1].className = "";
+    say("No photos in the “" + folder + "” folder yet. Add JPG or PNG files.");
+  } else if (index < 0 || !msg.hidden) step(1);
+}
+
+function check() {
+  if (!OWNER || !REPO) { say("Set OWNER and REPO at the top of index.html."); return; }
+  fetch("https://api.github.com/repos/" + OWNER + "/" + REPO + "/contents/" + encodePath(folder), { cache: "no-cache" })
+    .then(function (r) {
+      if (r.status === 404) throw new Error("Can't find the “" + folder + "” folder in " + OWNER + "/" + REPO + ".");
+      if (!r.ok) throw new Error("GitHub is busy or limiting requests. Trying again soon.");
+      return r.json();
+    })
+    .then(function (files) {
+      var list = files.filter(function (f) { return f.type === "file" && /\.(jpe?g|png|webp|gif)$/i.test(f.name); })
+        .map(function (f) { return { name: f.name, url: encodePath(folder + "/" + f.name) + "?v=" + f.sha }; })
+        .sort(function (a, b) { return a.name.localeCompare(b.name, undefined, { numeric: true }); });
+      var key = JSON.stringify(list);
+      if (key === JSON.stringify(photos) && photos.length) return;
+      if (key === pending) return;
+      pending = key;
+      // GitHub Pages takes a minute or two to publish, so hold changes briefly
+      setTimeout(function () {
+        if (pending !== key) return;
+        pending = ""; save("list", key); setPhotos(list);
+      }, photos.length ? 180000 : 0);
+    })
+    .catch(function (e) {
+      if (!photos.length) say(e.message === "Failed to fetch" ? "No internet connection. Trying again soon." : e.message);
+    });
+}
+
+function step(dir, fails) {
+  clearTimeout(timer);
+  if (!photos.length) return;
+  fails = fails || 0;
+  if (fails >= photos.length) {
+    say("Photos aren't loading. Trying again in 30 seconds.");
+    timer = setTimeout(function () { step(1); }, 30000);
+    return;
+  }
+  index = index < 0 ? 0 : (index + dir + photos.length) % photos.length;
+  var id = ++run, back = imgs[1 - front];
+  back.onload = function () {
+    if (id !== run) return;
+    back.className = "on"; imgs[front].className = "";
+    front = 1 - front; say("");
+    timer = setTimeout(function () { step(1); }, SECONDS * 1000);
+  };
+  back.onerror = function () { if (id === run) step(dir, fails + 1); };
+  back.removeAttribute("src");
+  back.src = photos[index].url;
+}
+
+function showBar() {
+  bar.className = "show"; document.body.style.cursor = "";
+  clearTimeout(barTimer);
+  barTimer = setTimeout(function () { bar.className = ""; document.body.style.cursor = "none"; }, 5000);
+}
+["mousemove", "click", "keydown", "touchstart"].forEach(function (e) { document.addEventListener(e, showBar); });
+document.getElementById("next").onclick = function () { step(1); };
+document.getElementById("prev").onclick = function () { step(-1); };
+document.getElementById("rotate").onclick = function () { angle = (angle + 90) % 360; save("angle", angle); applyLook(); };
+document.getElementById("fit").onclick = function () { fill = !fill; save("fit", fill ? "fill" : "fit"); applyLook(); };
+document.getElementById("full").onclick = function () {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else if (document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(function () {});
+};
+
+// Ask the TV to stay awake, where the browser supports it
+function stayAwake() { if (navigator.wakeLock) navigator.wakeLock.request("screen").catch(function () {}); }
+document.addEventListener("visibilitychange", function () { if (!document.hidden) stayAwake(); });
+
+applyLook(); stayAwake(); showBar();
+try { var old = JSON.parse(load("list")); if (old && old.length) setPhotos(old); } catch (e) {}
+check();
+setInterval(check, CHECK_MINUTES * 60000);
+</script>
+</body>
+</html>
